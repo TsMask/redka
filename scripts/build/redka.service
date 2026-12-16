@@ -2,6 +2,8 @@
 Description=Redka Database Service
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=60s
+StartLimitBurst=5
 ConditionPathExists=/usr/local/bin/redka
 
 [Service]
@@ -11,9 +13,7 @@ WorkingDirectory=/usr/local/etc/redka
 ExecStart=/usr/local/bin/redka -c /usr/local/etc/redka/redka.yaml
 
 Restart=on-failure
-RestartSec=5s
-StartLimitIntervalSec=60s
-StartLimitBurst=5
+RestartSec=10s
 
 # MemoryMax=2G
 # MemoryHigh=1.5G
