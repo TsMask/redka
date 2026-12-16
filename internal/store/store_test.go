@@ -3,11 +3,55 @@ package store
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"gorm.io/gorm"
 )
+
+type keyspaceStatsRecorder struct {
+	hits   atomic.Int64
+	misses atomic.Int64
+}
+
+func (r *keyspaceStatsRecorder) OnKeyspaceHit()  { r.hits.Add(1) }
+func (r *keyspaceStatsRecorder) OnKeyspaceMiss() { r.misses.Add(1) }
+
+func TestStoreKeyspaceStats(t *testing.T) {
+	db, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer db.Close()
+
+	rec := &keyspaceStatsRecorder{}
+	db.SetKeyspaceStats(rec)
+
+	db.KeyspaceHit()
+	db.KeyspaceMiss()
+	db.KeyspaceHits(3)
+	db.KeyspaceMisses(2)
+	db.KeyspaceHits(0)
+	db.KeyspaceMisses(-1)
+
+	// A request-scoped copy keeps the receiver.
+	db.WithContext(context.Background()).KeyspaceHit()
+
+	// A store created around a transaction starts without a receiver,
+	// but accepts one explicitly.
+	txStore := FromTx(db.Dialect, db.DB)
+	txStore.KeyspaceHit()
+	txStore.SetKeyspaceStats(rec)
+	txStore.KeyspaceHit()
+
+	if got := rec.hits.Load(); got != 6 {
+		t.Fatalf("hits = %d, want 6", got)
+	}
+	if got := rec.misses.Load(); got != 3 {
+		t.Fatalf("misses = %d, want 3", got)
+	}
+}
 
 func TestExclusiveTransactionWaitsForWriteCommitter(t *testing.T) {
 	db, err := Open(":memory:")

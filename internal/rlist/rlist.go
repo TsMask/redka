@@ -140,11 +140,13 @@ func (d *DB) Get(key string, idx int) (core.Value, error) {
 		Scopes(store.NotExpired(now)).
 		First(&rkey).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
+		d.store.KeyspaceMiss()
 		return nil, core.ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
+	d.store.KeyspaceHit()
 
 	actualIdx := idx
 	if idx < 0 {
@@ -194,11 +196,13 @@ func (d *DB) Len(key string) (int, error) {
 		First(&rkey).Error
 
 	if errors.Is(err, gorm.ErrRecordNotFound) {
+		d.store.KeyspaceMiss()
 		return 0, nil
 	}
 	if err != nil {
 		return 0, err
 	}
+	d.store.KeyspaceHit()
 	return rkey.KLen, nil
 }
 
@@ -695,11 +699,13 @@ func (d *DB) Range(key string, start, stop int) ([]core.Value, error) {
 		Scopes(store.NotExpired(now)).
 		First(&rkey).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
+		d.store.KeyspaceMiss()
 		return []core.Value{}, nil
 	}
 	if err != nil {
 		return nil, err
 	}
+	d.store.KeyspaceHit()
 
 	actualStart := start
 	actualStop := stop

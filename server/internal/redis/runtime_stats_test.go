@@ -66,3 +66,18 @@ func TestRuntimeStatsCommandStatsEmpty(t *testing.T) {
 		t.Fatalf("empty command stats = %#v, want none", got)
 	}
 }
+
+func TestRuntimeStatsKeyspace(t *testing.T) {
+	stats := NewRuntimeStats(time.Now(), "run-id")
+	stats.OnKeyspaceHit()
+	stats.OnKeyspaceHit()
+	stats.OnKeyspaceMiss()
+
+	snap := stats.Snapshot(time.Now())
+	if snap.KeyspaceHits != 2 {
+		t.Fatalf("keyspace hits = %d, want 2", snap.KeyspaceHits)
+	}
+	if snap.KeyspaceMisses != 1 {
+		t.Fatalf("keyspace misses = %d, want 1", snap.KeyspaceMisses)
+	}
+}

@@ -38,6 +38,7 @@ func (cmd Setrange) Run(w redis.Writer, red redis.Redka) (any, error) {
 	if len(cmd.value) == 0 {
 		val, err := red.Str().Get(cmd.key)
 		if err == core.ErrNotFound {
+			redis.RecordKeyspaceMiss(w)
 			w.WriteInt(0)
 			return 0, nil
 		}
@@ -45,6 +46,7 @@ func (cmd Setrange) Run(w redis.Writer, red redis.Redka) (any, error) {
 			w.WriteError(cmd.Error(err))
 			return nil, err
 		}
+		redis.RecordKeyspaceHit(w)
 		w.WriteInt(len(val))
 		return len(val), nil
 	}
@@ -83,6 +85,12 @@ func ParseGetrange(b redis.BaseCmd) (Getrange, error) {
 
 func (cmd Getrange) Run(w redis.Writer, red redis.Redka) (any, error) {
 	val, err := red.Str().GetRange(cmd.key, cmd.start, cmd.end)
+	if err == core.ErrNotFound {
+		redis.RecordKeyspaceMiss(w)
+	}
+	if err == nil {
+		redis.RecordKeyspaceHit(w)
+	}
 	if err != nil {
 		w.WriteError(cmd.Error(err))
 		return nil, err

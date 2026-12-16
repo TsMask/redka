@@ -30,7 +30,7 @@ func ParseLTrim(b redis.BaseCmd) (LTrim, error) {
 
 func (cmd LTrim) Run(w redis.Writer, red redis.Redka) (any, error) {
 	// Redis only signals a watched key when it existed before LTRIM.
-	existed, err := red.Key().Exists(cmd.key)
+	existed, err := red.WithoutKeyspaceStats().Key().Exists(cmd.key)
 	if err != nil {
 		w.WriteError(cmd.Error(err))
 		return nil, err

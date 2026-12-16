@@ -289,7 +289,15 @@ func (d *DB) Count(key string, min, max float64) (int, error) {
 		Scopes(store.NotExpired(now)).
 		Where("rzset.score BETWEEN ? AND ?", min, max).
 		Count(&count).Error
-	return int(count), err
+	if err != nil {
+		return 0, err
+	}
+	if count > 0 {
+		d.store.KeyspaceHit()
+	} else {
+		d.store.KeyspaceMiss()
+	}
+	return int(count), nil
 }
 
 // Delete removes elements from a set.
@@ -363,14 +371,16 @@ func (d *DB) GetRank(key string, elem any) (rank int, score float64, err error) 
 		Where("rkey.kdb = ? AND rkey.kname = ? AND rzset.elem = ?", d.dbIdx, key, elemb).
 		Scopes(store.NotExpired(now)).
 		Select("rzset.score as score").
-		Scan(&result).Error
+		First(&result).Error
 
 	if errors.Is(err, gorm.ErrRecordNotFound) {
+		d.store.KeyspaceMiss()
 		return 0, 0, core.ErrNotFound
 	}
 	if err != nil {
 		return 0, 0, err
 	}
+	d.store.KeyspaceHit()
 
 	// Count elements with score less than the target score, or equal score
 	// but lexicographically smaller element (for tie-breaking in ascending order)
@@ -404,14 +414,16 @@ func (d *DB) GetRankRev(key string, elem any) (rank int, score float64, err erro
 		Where("rkey.kdb = ? AND rkey.kname = ? AND rzset.elem = ?", d.dbIdx, key, elemb).
 		Scopes(store.NotExpired(now)).
 		Select("rzset.score as score").
-		Scan(&result).Error
+		First(&result).Error
 
 	if errors.Is(err, gorm.ErrRecordNotFound) {
+		d.store.KeyspaceMiss()
 		return 0, 0, core.ErrNotFound
 	}
 	if err != nil {
 		return 0, 0, err
 	}
+	d.store.KeyspaceHit()
 
 	var count int64
 	err = d.db().Model(&store.RZSet{}).
@@ -445,11 +457,13 @@ func (d *DB) GetScore(key string, elem any) (float64, error) {
 		First(&result).Error
 
 	if errors.Is(err, gorm.ErrRecordNotFound) {
+		d.store.KeyspaceMiss()
 		return 0, core.ErrNotFound
 	}
 	if err != nil {
 		return 0, err
 	}
+	d.store.KeyspaceHit()
 	return result.Score, nil
 }
 
@@ -657,7 +671,15 @@ func (d *DB) Len(key string) (int, error) {
 		Where("rkey.kdb = ? AND rkey.kname = ?", d.dbIdx, key).
 		Scopes(store.NotExpired(now)).
 		Count(&count).Error
-	return int(count), err
+	if err != nil {
+		return 0, err
+	}
+	if count > 0 {
+		d.store.KeyspaceHit()
+	} else {
+		d.store.KeyspaceMiss()
+	}
+	return int(count), nil
 }
 
 // Range returns a range of elements from a set.
@@ -669,11 +691,13 @@ func (d *DB) Range(key string, start, stop int) ([]SetItem, error) {
 		Scopes(store.NotExpired(now)).
 		First(&rkey).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
+		d.store.KeyspaceMiss()
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
+	d.store.KeyspaceHit()
 
 	var results []store.RZSet
 	err = d.db().Where("kid = ?", rkey.ID).
@@ -1071,11 +1095,13 @@ func (c RangeCmd) rangeRank() ([]SetItem, error) {
 		Scopes(store.NotExpired(now)).
 		First(&keyMeta).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
+		c.db.store.KeyspaceMiss()
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
+	c.db.store.KeyspaceHit()
 
 	// Calculate limit
 	count := c.byRank.stop - c.byRank.start + 1
@@ -1122,11 +1148,13 @@ func (c RangeCmd) rangeScore() ([]SetItem, error) {
 		Scopes(store.NotExpired(now)).
 		First(&keyMeta).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
+		c.db.store.KeyspaceMiss()
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
+	c.db.store.KeyspaceHit()
 
 	// Determine order
 	order := "score ASC, elem ASC"

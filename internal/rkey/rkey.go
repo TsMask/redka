@@ -85,7 +85,14 @@ func (d *DB) Count(keys ...string) (int, error) {
 		Where("kdb = ? AND kname IN ?", d.dbIdx, keys).
 		Scopes(store.NotExpired(now)).
 		Count(&count).Error
-	return int(count), err
+	if err != nil {
+		return 0, err
+	}
+	d.store.KeyspaceHits(int(count))
+	if missed := len(keys) - int(count); missed > 0 {
+		d.store.KeyspaceMisses(missed)
+	}
+	return int(count), nil
 }
 
 // Delete deletes keys and their values, regardless of the type.
@@ -224,11 +231,13 @@ func (d *DB) Get(key string) (core.Key, error) {
 		Scopes(store.NotExpired(now)).
 		First(&rkey).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
+		d.store.KeyspaceMiss()
 		return core.Key{}, core.ErrNotFound
 	}
 	if err != nil {
 		return core.Key{}, err
 	}
+	d.store.KeyspaceHit()
 	return core.Key{
 		ID:      rkey.ID,
 		Key:     rkey.KName,
@@ -337,11 +346,13 @@ func (d *DB) Random() (core.Key, error) {
 		Scopes(store.NotExpired(now), store.RandomOrder(d.store.Dialect)).
 		First(&rkey).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
+		d.store.KeyspaceMiss()
 		return core.Key{}, core.ErrNotFound
 	}
 	if err != nil {
 		return core.Key{}, err
 	}
+	d.store.KeyspaceHit()
 	return core.Key{
 		ID:      rkey.ID,
 		Key:     rkey.KName,

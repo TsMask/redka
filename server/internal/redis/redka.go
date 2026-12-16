@@ -195,6 +195,12 @@ func (r Redka) Store() *store.Store {
 	return r.store
 }
 
+// WithoutKeyspaceStats returns a copy whose repository reads do not report
+// keyspace hits or misses. Used for internal bookkeeping reads.
+func (r Redka) WithoutKeyspaceStats() Redka {
+	return NewRedka(r.ctx, r.store.WithoutKeyspaceStats(), r.dbIdx)
+}
+
 // Hash returns the hash repository.
 func (r Redka) Hash() RHash {
 	return r.hash

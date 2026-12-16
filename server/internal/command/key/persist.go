@@ -23,7 +23,7 @@ func ParsePersist(b redis.BaseCmd) (Persist, error) {
 }
 
 func (cmd Persist) Run(w redis.Writer, red redis.Redka) (any, error) {
-	key, err := red.Key().Get(cmd.key)
+	key, err := red.WithoutKeyspaceStats().Key().Get(cmd.key)
 	if err == core.ErrNotFound {
 		w.WriteInt(0)
 		return false, nil

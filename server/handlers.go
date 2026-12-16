@@ -574,7 +574,7 @@ func handleMulti(
 			// A savepoint keeps a failing command atomic even when its repository
 			// has already written part of the operation before returning an error.
 			touch, err := runMultiCommand(
-				ctx, tx, dialect, dbIdx, i, pcmd, responses, tracker, &callStats)
+				ctx, db, tx, dialect, dbIdx, i, pcmd, responses, tracker, &callStats)
 			if err != nil {
 				if !isMultiRuntimeError(err) {
 					return err
@@ -608,7 +608,7 @@ type commandCallStat struct {
 }
 
 func runMultiCommand(
-	ctx context.Context, tx *gorm.DB, dialect store.Dialect, dbIdx, index int,
+	ctx context.Context, db *store.Store, tx *gorm.DB, dialect store.Dialect, dbIdx, index int,
 	pcmd redis.Cmd, w redis.Writer, tracker *watchTracker, callStats *[]commandCallStat,
 ) (watchTouch, error) {
 	needsSavepoint := multiNeedsSavepoint(pcmd.Name())
@@ -621,14 +621,20 @@ func runMultiCommand(
 	}
 
 	s := store.FromTx(dialect, tx)
+	s.SetKeyspaceStats(db.KeyspaceStats())
 	red := redis.NewRedka(ctx, s, dbIdx)
+	var watchRed redis.Redka
+	if pcmd.Name() == "zadd" || pcmd.Name() == "zincrby" {
+		// Watch bookkeeping reads are internal and must not affect keyspace stats.
+		watchRed = redis.NewRedka(ctx, s.WithoutKeyspaceStats(), dbIdx)
+	}
 	var zaddBefore map[string]float64
 	if pcmd.Name() == "zadd" {
-		zaddBefore = zaddScoresBefore(red, pcmd.Args())
+		zaddBefore = zaddScoresBefore(watchRed, pcmd.Args())
 	}
 	var zincrbyExisted bool
 	if pcmd.Name() == "zincrby" {
-		zincrbyExisted = zincrbyExistedBefore(red, pcmd.Args())
+		zincrbyExisted = zincrbyExistedBefore(watchRed, pcmd.Args())
 	}
 	errCountBefore := 0
 	if mw, ok := w.(*multiWriter); ok {
@@ -659,7 +665,7 @@ func runMultiCommand(
 		return watchTouch{}, runErr
 	}
 	if pcmd.Name() == "zadd" {
-		return zaddTouchAfter(dbIdx, pcmd.Args(), zaddBefore, red), nil
+		return zaddTouchAfter(dbIdx, pcmd.Args(), zaddBefore, watchRed), nil
 	}
 	if pcmd.Name() == "zincrby" {
 		return zincrbyTouchAfter(dbIdx, pcmd.Args(), zincrbyExisted), nil
@@ -833,13 +839,18 @@ func handleSingle(
 
 	s := db.WithContext(ctx)
 	red := redis.NewRedka(ctx, s, dbIdx)
+	var watchRed redis.Redka
+	if pcmd.Name() == "zadd" || pcmd.Name() == "zincrby" {
+		// Watch bookkeeping reads are internal and must not affect keyspace stats.
+		watchRed = redis.NewRedka(ctx, s.WithoutKeyspaceStats(), dbIdx)
+	}
 	var zaddBefore map[string]float64
 	if pcmd.Name() == "zadd" {
-		zaddBefore = zaddScoresBefore(red, pcmd.Args())
+		zaddBefore = zaddScoresBefore(watchRed, pcmd.Args())
 	}
 	var zincrbyExisted bool
 	if pcmd.Name() == "zincrby" {
-		zincrbyExisted = zincrbyExistedBefore(red, pcmd.Args())
+		zincrbyExisted = zincrbyExistedBefore(watchRed, pcmd.Args())
 	}
 	result, err := pcmd.Run(w, red)
 	if err != nil {
@@ -847,7 +858,7 @@ func handleSingle(
 		return
 	}
 	if pcmd.Name() == "zadd" {
-		applyWatchTouch(tracker, zaddTouchAfter(dbIdx, pcmd.Args(), zaddBefore, red))
+		applyWatchTouch(tracker, zaddTouchAfter(dbIdx, pcmd.Args(), zaddBefore, watchRed))
 		return
 	}
 	if pcmd.Name() == "zincrby" {

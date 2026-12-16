@@ -25,6 +25,7 @@ func ParseGet(b redis.BaseCmd) (Get, error) {
 func (cmd Get) Run(w redis.Writer, red redis.Redka) (any, error) {
 	val, err := red.Str().Get(cmd.key)
 	if err == core.ErrNotFound {
+		redis.RecordKeyspaceMiss(w)
 		w.WriteNull()
 		return val, nil
 	}
@@ -32,6 +33,7 @@ func (cmd Get) Run(w redis.Writer, red redis.Redka) (any, error) {
 		w.WriteError(cmd.Error(err))
 		return nil, err
 	}
+	redis.RecordKeyspaceHit(w)
 	w.WriteBulk(val)
 	return val, nil
 }

@@ -53,6 +53,7 @@ func New(net string, addr string, db *store.Store) *Server {
 func NewWithConfig(net string, addr string, db *store.Store, cfg *config.ServerConfig) *Server {
 	runtimeStats := redis.NewRuntimeStats(time.Now(), redis.NewRuntimeRunID())
 	clientRegistry := redis.InitClientRegistry()
+	db.SetKeyspaceStats(runtimeStats)
 
 	// Use provided config or default
 	if cfg == nil {

@@ -33,8 +33,10 @@ func (cmd SIsMember) Run(w redis.Writer, red redis.Redka) (any, error) {
 		return nil, err
 	}
 	if ok {
+		redis.RecordKeyspaceHit(w)
 		w.WriteInt(1)
 	} else {
+		redis.RecordKeyspaceMiss(w)
 		w.WriteInt(0)
 	}
 	return ok, nil

@@ -48,6 +48,13 @@ var (
 	ErrValueType = errors.New("invalid value type")
 )
 
+// KeyspaceStats receives keyspace hit/miss notifications from repositories.
+// A hit means a key lookup found the key; a miss means it did not.
+type KeyspaceStats interface {
+	OnKeyspaceHit()
+	OnKeyspaceMiss()
+}
+
 // Key represents a key data structure.
 // Each key uniquely identifies a data structure stored in the
 // database (e.g. a string, a list, or a hash). There can be only one

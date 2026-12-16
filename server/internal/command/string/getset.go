@@ -32,9 +32,11 @@ func (cmd GetSet) Run(w redis.Writer, red redis.Redka) (any, error) {
 	}
 
 	if oldVal == nil {
+		redis.RecordKeyspaceMiss(w)
 		w.WriteNull()
 		return core.Value(nil), nil
 	}
+	redis.RecordKeyspaceHit(w)
 	w.WriteBulk(oldVal)
 	return oldVal, nil
 }

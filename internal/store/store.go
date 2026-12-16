@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tsmask/redka/internal/core"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 	"gorm.io/gorm/logger"
@@ -22,6 +23,7 @@ type Store struct {
 	inTx           bool          // true when DB is already a transaction
 	writeMu        *sync.RWMutex // gates destructive flush operations
 	lifecycle      *storeLifecycle
+	keyspaceStats  core.KeyspaceStats
 }
 
 type storeLifecycle struct {
@@ -107,6 +109,58 @@ func (s *Store) WithContext(ctx context.Context) *Store {
 // InTx reports whether this handle is bound to an existing transaction.
 func (s *Store) InTx() bool {
 	return s.inTx
+}
+
+// SetKeyspaceStats sets the receiver for keyspace hit/miss notifications.
+func (s *Store) SetKeyspaceStats(stats core.KeyspaceStats) {
+	s.keyspaceStats = stats
+}
+
+// KeyspaceStats returns the current keyspace stats receiver.
+func (s *Store) KeyspaceStats() core.KeyspaceStats {
+	return s.keyspaceStats
+}
+
+// WithoutKeyspaceStats returns a copy that does not notify keyspace stats.
+// Used for internal bookkeeping reads that are not client lookups.
+func (s *Store) WithoutKeyspaceStats() *Store {
+	requestStore := *s
+	requestStore.keyspaceStats = nil
+	return &requestStore
+}
+
+// KeyspaceHit records a successful key lookup.
+func (s *Store) KeyspaceHit() {
+	if s.keyspaceStats != nil {
+		s.keyspaceStats.OnKeyspaceHit()
+	}
+}
+
+// KeyspaceMiss records a failed key lookup.
+func (s *Store) KeyspaceMiss() {
+	if s.keyspaceStats != nil {
+		s.keyspaceStats.OnKeyspaceMiss()
+	}
+}
+
+// KeyspaceHits records n successful key lookups.
+func (s *Store) KeyspaceHits(n int) {
+	if s.keyspaceStats == nil || n <= 0 {
+		return
+	}
+	for ; n > 0; n-- {
+		s.keyspaceStats.OnKeyspaceHit()
+	}
+}
+
+// KeyspaceMisses records n failed key lookups.
+func (s *Store) KeyspaceMisses(n int) {
+	if s.keyspaceStats == nil || n <= 0 {
+		return
+	}
+	for ; n > 0; n-- {
+		s.keyspaceStats.OnKeyspaceMiss()
+	}
 }
 
 // FromTx wraps an existing database transaction. Repository calls to

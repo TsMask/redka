@@ -148,7 +148,15 @@ func (d *DB) Exists(key, field string) (bool, error) {
 		Scopes(store.NotExpired(now)).
 		Count(&result.Count).Error
 
-	return result.Count > 0, err
+	if err != nil {
+		return false, err
+	}
+	if result.Count > 0 {
+		d.store.KeyspaceHit()
+	} else {
+		d.store.KeyspaceMiss()
+	}
+	return result.Count > 0, nil
 }
 
 // Fields returns all fields in a hash.
@@ -162,6 +170,11 @@ func (d *DB) Fields(key string) ([]string, error) {
 		Find(&results).Error
 	if err != nil {
 		return nil, err
+	}
+	if len(results) > 0 {
+		d.store.KeyspaceHit()
+	} else {
+		d.store.KeyspaceMiss()
 	}
 
 	fields := make([]string, len(results))
@@ -185,11 +198,13 @@ func (d *DB) Get(key, field string) (core.Value, error) {
 		First(&result).Error
 
 	if errors.Is(err, gorm.ErrRecordNotFound) {
+		d.store.KeyspaceMiss()
 		return core.Value{}, core.ErrNotFound
 	}
 	if err != nil {
 		return core.Value{}, err
 	}
+	d.store.KeyspaceHit()
 	return core.Value(result.Value), nil
 }
 
@@ -208,6 +223,10 @@ func (d *DB) GetMany(key string, fields ...string) (map[string]core.Value, error
 		Find(&results).Error
 	if err != nil {
 		return nil, err
+	}
+	d.store.KeyspaceHits(len(results))
+	if missed := len(fields) - len(results); missed > 0 {
+		d.store.KeyspaceMisses(missed)
 	}
 
 	items := make(map[string]core.Value, len(results))
@@ -536,6 +555,14 @@ func (d *DB) Len(key string) (int, error) {
 		Scopes(store.NotExpired(now)).
 		Count(&result.Count).Error
 
+	if err != nil {
+		return 0, err
+	}
+	if result.Count > 0 {
+		d.store.KeyspaceHit()
+	} else {
+		d.store.KeyspaceMiss()
+	}
 	return int(result.Count), err
 }
 
@@ -550,11 +577,13 @@ func (d *DB) Random(key string) (HashItem, error) {
 		First(&rhash).Error
 
 	if errors.Is(err, gorm.ErrRecordNotFound) {
+		d.store.KeyspaceMiss()
 		return HashItem{}, core.ErrNotFound
 	}
 	if err != nil {
 		return HashItem{}, err
 	}
+	d.store.KeyspaceHit()
 	return HashItem{Field: rhash.KField, Value: core.Value(rhash.KVal)}, nil
 }
 
@@ -577,6 +606,11 @@ func (d *DB) RandFields(key string, count int) ([]HashItem, error) {
 	err := query.Find(&results).Error
 	if err != nil {
 		return nil, err
+	}
+	if len(results) > 0 {
+		d.store.KeyspaceHit()
+	} else {
+		d.store.KeyspaceMiss()
 	}
 
 	items := make([]HashItem, len(results))
@@ -936,11 +970,13 @@ func (d *DB) StrLen(key, field string) (int, error) {
 		First(&result).Error
 
 	if errors.Is(err, gorm.ErrRecordNotFound) {
+		d.store.KeyspaceMiss()
 		return 0, core.ErrNotFound
 	}
 	if err != nil {
 		return 0, err
 	}
+	d.store.KeyspaceHit()
 	return result.Len, nil
 }
 
@@ -955,6 +991,11 @@ func (d *DB) Values(key string) ([]core.Value, error) {
 		Find(&results).Error
 	if err != nil {
 		return nil, err
+	}
+	if len(results) > 0 {
+		d.store.KeyspaceHit()
+	} else {
+		d.store.KeyspaceMiss()
 	}
 
 	values := make([]core.Value, len(results))
@@ -975,6 +1016,11 @@ func (d *DB) Items(key string) (map[string]core.Value, error) {
 		Find(&results).Error
 	if err != nil {
 		return nil, err
+	}
+	if len(results) > 0 {
+		d.store.KeyspaceHit()
+	} else {
+		d.store.KeyspaceMiss()
 	}
 
 	items := make(map[string]core.Value, len(results))
@@ -1003,6 +1049,11 @@ func (d *DB) RandField(key string, count int, withValues bool) ([]HashItem, erro
 	err := query.Find(&results).Error
 	if err != nil {
 		return nil, err
+	}
+	if len(results) > 0 {
+		d.store.KeyspaceHit()
+	} else {
+		d.store.KeyspaceMiss()
 	}
 
 	items := make([]HashItem, len(results))

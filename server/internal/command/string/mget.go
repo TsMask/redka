@@ -32,6 +32,10 @@ func (cmd MGet) Run(w redis.Writer, red redis.Redka) (any, error) {
 		w.WriteError(cmd.Error(err))
 		return nil, err
 	}
+	redis.RecordKeyspaceHits(w, len(items))
+	if missed := len(cmd.keys) - len(items); missed > 0 {
+		redis.RecordKeyspaceMisses(w, missed)
+	}
 
 	// Write the result.
 	// It will contain all values in the order of keys.

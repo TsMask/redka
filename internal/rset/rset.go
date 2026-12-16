@@ -686,6 +686,10 @@ func (d *DB) ExistsMany(key string, members ...any) ([]bool, error) {
 	if err != nil {
 		return nil, err
 	}
+	d.store.KeyspaceHits(len(results))
+	if missed := len(members) - len(results); missed > 0 {
+		d.store.KeyspaceMisses(missed)
+	}
 
 	existMap := make(map[string]bool)
 	for _, r := range results {
@@ -712,6 +716,11 @@ func (d *DB) Items(key string) ([]core.Value, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(results) > 0 {
+		d.store.KeyspaceHit()
+	} else {
+		d.store.KeyspaceMiss()
+	}
 
 	items := make([]core.Value, len(results))
 	for i, r := range results {
@@ -732,7 +741,15 @@ func (d *DB) Len(key string) (int, error) {
 		Scopes(store.NotExpired(now)).
 		Count(&result.Count).Error
 
-	return int(result.Count), err
+	if err != nil {
+		return 0, err
+	}
+	if result.Count > 0 {
+		d.store.KeyspaceHit()
+	} else {
+		d.store.KeyspaceMiss()
+	}
+	return int(result.Count), nil
 }
 
 // Move moves an element from one set to another.
@@ -996,11 +1013,13 @@ func (d *DB) Random(key string) (core.Value, error) {
 		First(&rset).Error
 
 	if errors.Is(err, gorm.ErrRecordNotFound) {
+		d.store.KeyspaceMiss()
 		return core.Value{}, core.ErrNotFound
 	}
 	if err != nil {
 		return core.Value{}, err
 	}
+	d.store.KeyspaceHit()
 	return core.Value(rset.Elem), nil
 }
 
@@ -1023,6 +1042,11 @@ func (d *DB) RandMember(key string, count int) ([]core.Value, error) {
 	err := query.Find(&rsets).Error
 	if err != nil {
 		return nil, err
+	}
+	if len(rsets) > 0 {
+		d.store.KeyspaceHit()
+	} else {
+		d.store.KeyspaceMiss()
 	}
 
 	items := make([]core.Value, len(rsets))
