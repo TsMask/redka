@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"testing"
@@ -295,7 +296,7 @@ func (c *respClient) readReply(t *testing.T) respReply {
 			return respReply{kind: kind, null: true}
 		}
 		data := make([]byte, n+2)
-		if _, err := c.reader.Read(data); err != nil {
+		if _, err := io.ReadFull(c.reader, data); err != nil {
 			t.Fatalf("read bulk: %v", err)
 		}
 		return respReply{kind: kind, str: string(data[:n])}

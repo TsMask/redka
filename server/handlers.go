@@ -27,13 +27,15 @@ func createHandlers(
 	tracker := newWatchTracker()
 	handler := timeout(
 		logging(
-			auth(
-				watch(
-					tracker, db,
-					parse(
-						multi(
-							tracker, db,
-							handle(db, clientRegistry, tracker),
+			commandStats(
+				auth(
+					watch(
+						tracker, db,
+						parse(
+							multi(
+								tracker, db,
+								handle(db, clientRegistry, tracker),
+							),
 						),
 					),
 				),
@@ -43,6 +45,77 @@ func createHandlers(
 		60*time.Second,
 	)
 	return handler, tracker
+}
+
+// commandStats records per-command call statistics for INFO commandstats.
+func commandStats(next redcon.HandlerFunc) redcon.HandlerFunc {
+	return func(conn redcon.Conn, cmd redcon.Command) {
+		if len(cmd.Args) == 0 {
+			next(conn, cmd)
+			return
+		}
+		stats := getRuntimeStats(conn)
+		if stats == nil {
+			next(conn, cmd)
+			return
+		}
+
+		tracker := &commandStatsConn{Conn: conn}
+		start := time.Now()
+		next(tracker, cmd)
+		elapsed := time.Since(start)
+
+		if tracker.ignored {
+			return
+		}
+		name := redis.CommandStatsName(string(cmd.Args[0]), cmd.Args[1:])
+		if tracker.rejected {
+			stats.OnCommandRejected(name)
+			return
+		}
+		stats.OnCommandCall(name, elapsed.Microseconds(), tracker.failed)
+	}
+}
+
+// commandStatsConn tracks error output and pre-execution rejection for the
+// command currently passing through the handler chain.
+type commandStatsConn struct {
+	redcon.Conn
+	failed   bool
+	rejected bool
+	ignored  bool
+}
+
+func (c *commandStatsConn) WriteError(msg string) {
+	c.failed = true
+	c.Conn.WriteError(msg)
+}
+
+func (c *commandStatsConn) WriteAny(v any) {
+	if _, ok := v.(error); ok {
+		c.failed = true
+	}
+	c.Conn.WriteAny(v)
+}
+
+func (c *commandStatsConn) markCommandRejected() { c.rejected = true }
+func (c *commandStatsConn) markCommandIgnored()  { c.ignored = true }
+
+type commandStatsMarker interface {
+	markCommandRejected()
+	markCommandIgnored()
+}
+
+func markCommandRejected(conn redcon.Conn) {
+	if marker, ok := conn.(commandStatsMarker); ok {
+		marker.markCommandRejected()
+	}
+}
+
+func markCommandIgnored(conn redcon.Conn) {
+	if marker, ok := conn.(commandStatsMarker); ok {
+		marker.markCommandIgnored()
+	}
 }
 
 // auth checks if the client is authenticated before executing commands.
@@ -72,6 +145,7 @@ func auth(next redcon.HandlerFunc) redcon.HandlerFunc {
 			authenticated, _ = v.(bool)
 		}
 		if !authenticated {
+			markCommandRejected(conn)
 			conn.WriteError("NOAUTH Authentication required")
 			return
 		}
@@ -166,6 +240,7 @@ func parse(next redcon.HandlerFunc) redcon.HandlerFunc {
 		}
 		pcmd, err := command.Parse(cmd.Args)
 		if err != nil {
+			markCommandRejected(conn)
 			if state := getState(conn); state.inMulti {
 				state.markDirtyExec()
 			}
@@ -177,6 +252,7 @@ func parse(next redcon.HandlerFunc) redcon.HandlerFunc {
 		// MULTI, EXEC, and DISCARD are handled by name before the command
 		// queue; command.Parse returns its placeholder for them.
 		if isUnknown && name != "multi" && name != "exec" && name != "discard" {
+			markCommandIgnored(conn)
 			if state := getState(conn); state.inMulti {
 				state.markDirtyExec()
 			}
@@ -185,11 +261,17 @@ func parse(next redcon.HandlerFunc) redcon.HandlerFunc {
 		}
 		state := getState(conn)
 		if err := state.push(pcmd); err != nil {
+			markCommandRejected(conn)
 			if state.inMulti {
 				state.markDirtyExec()
 			}
 			conn.WriteError(err.Error())
 			return
+		}
+		if state.inMulti && name != "multi" && name != "exec" && name != "discard" {
+			// Queued commands count when EXEC runs them, not when they are
+			// accepted into the transaction.
+			markCommandIgnored(conn)
 		}
 		next(conn, cmd)
 	}
@@ -207,6 +289,7 @@ func watch(
 		case "watch":
 			trackCommand(conn, "watch")
 			if len(cmd.Args) < 2 {
+				markCommandRejected(conn)
 				if state := getState(conn); state.inMulti {
 					state.markDirtyExec()
 				}
@@ -215,6 +298,7 @@ func watch(
 			}
 			state := getState(conn)
 			if state.inMulti {
+				markCommandRejected(conn)
 				conn.WriteError(redis.ErrWatchInsideMulti.Error())
 				return
 			}
@@ -250,6 +334,7 @@ func watch(
 		case "unwatch":
 			if len(cmd.Args) != 1 {
 				trackCommand(conn, "unwatch")
+				markCommandRejected(conn)
 				if state := getState(conn); state.inMulti {
 					state.markDirtyExec()
 				}
@@ -480,13 +565,16 @@ func handleMulti(
 	dbIdx := redis.GetSelectedDB(w)
 	var responses *multiWriter
 	var touches []watchTouch
+	var callStats []commandCallStat
 	err := db.TransactionRetry(ctx, func(tx *gorm.DB, dialect store.Dialect) error {
 		responses = newMultiWriter(w)
 		touches = nil
+		callStats = nil
 		for i, pcmd := range state.cmds {
 			// A savepoint keeps a failing command atomic even when its repository
 			// has already written part of the operation before returning an error.
-			touch, err := runMultiCommand(ctx, tx, dialect, dbIdx, i, pcmd, responses, tracker)
+			touch, err := runMultiCommand(
+				ctx, tx, dialect, dbIdx, i, pcmd, responses, tracker, &callStats)
 			if err != nil {
 				if !isMultiRuntimeError(err) {
 					return err
@@ -503,14 +591,25 @@ func handleMulti(
 		w.WriteError("ERR EXEC transaction failed")
 		return
 	}
+	if stats := redis.GetRuntimeStats(w); stats != nil {
+		for _, stat := range callStats {
+			stats.OnCommandCall(stat.name, stat.usec, stat.failed)
+		}
+	}
 	applyWatchTouches(tracker, touches)
 	w.WriteArray(len(state.cmds))
 	responses.flush()
 }
 
+type commandCallStat struct {
+	name   string
+	usec   int64
+	failed bool
+}
+
 func runMultiCommand(
 	ctx context.Context, tx *gorm.DB, dialect store.Dialect, dbIdx, index int,
-	pcmd redis.Cmd, w redis.Writer, tracker *watchTracker,
+	pcmd redis.Cmd, w redis.Writer, tracker *watchTracker, callStats *[]commandCallStat,
 ) (watchTouch, error) {
 	needsSavepoint := multiNeedsSavepoint(pcmd.Name())
 	var name string
@@ -531,7 +630,22 @@ func runMultiCommand(
 	if pcmd.Name() == "zincrby" {
 		zincrbyExisted = zincrbyExistedBefore(red, pcmd.Args())
 	}
+	errCountBefore := 0
+	if mw, ok := w.(*multiWriter); ok {
+		errCountBefore = mw.errCount
+	}
+	start := time.Now()
 	result, runErr := pcmd.Run(w, red)
+	usec := time.Since(start).Microseconds()
+	failed := runErr != nil
+	if mw, ok := w.(*multiWriter); ok {
+		failed = failed || mw.errCount > errCountBefore
+	}
+	*callStats = append(*callStats, commandCallStat{
+		name:   redis.CommandStatsName(pcmd.Name(), pcmd.Args()),
+		usec:   usec,
+		failed: failed,
+	})
 	if runErr != nil && needsSavepoint {
 		if err := tx.Exec("ROLLBACK TO SAVEPOINT " + name).Error; err != nil {
 			slog.Warn("rollback multi command",
@@ -636,6 +750,7 @@ type multiWriter struct {
 	parent   redis.Writer
 	data     []byte
 	contexts []multiContextUpdate
+	errCount int
 }
 
 func newMultiWriter(parent redis.Writer) *multiWriter {
@@ -651,6 +766,9 @@ func (w *multiWriter) SetContext(key string, val any) {
 }
 
 func (w *multiWriter) WriteAny(v any) {
+	if _, ok := v.(error); ok {
+		w.errCount++
+	}
 	w.data = redcon.AppendAny(w.data, v)
 }
 
@@ -667,6 +785,7 @@ func (w *multiWriter) WriteBulkString(bulk string) {
 }
 
 func (w *multiWriter) WriteError(msg string) {
+	w.errCount++
 	w.data = redcon.AppendError(w.data, msg)
 }
 

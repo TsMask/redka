@@ -75,6 +75,8 @@ func (c Info) buildInfo(sections []string, w redis.Writer, red redis.Redka) stri
 			parts = append(parts, c.infoCluster())
 		case "errorstats":
 			parts = append(parts, c.infoErrorStats(snap))
+		case "commandstats":
+			parts = append(parts, c.infoCommandStats(snap))
 		case "keyspace":
 			parts = append(parts, c.infoKeyspace(w, red))
 		}
@@ -444,6 +446,23 @@ func (c Info) infoErrorStats(snap redis.RuntimeSnapshot) string {
 	return strings.Join(lines, "\r\n")
 }
 
+func (c Info) infoCommandStats(snap redis.RuntimeSnapshot) string {
+	lines := make([]string, 0, len(snap.CommandStats)+1)
+	lines = append(lines, "# Commandstats")
+	for _, stat := range snap.CommandStats {
+		usecPerCall := 0.0
+		if stat.Calls > 0 {
+			usecPerCall = float64(stat.Usec) / float64(stat.Calls)
+		}
+		lines = append(lines, fmt.Sprintf(
+			"cmdstat_%s:calls=%d,usec=%d,usec_per_call=%.2f,rejected_calls=%d,failed_calls=%d",
+			stat.Name, stat.Calls, stat.Usec, usecPerCall,
+			stat.RejectedCalls, stat.FailedCalls,
+		))
+	}
+	return strings.Join(lines, "\r\n")
+}
+
 func (c Info) infoKeyspace(w redis.Writer, red redis.Redka) string {
 	var lines []string
 	lines = append(lines, "# Keyspace")
@@ -544,6 +563,7 @@ func infoAllSections() []string {
 		"stats",
 		"replication",
 		"cpu",
+		"commandstats",
 		"modules",
 		"cluster",
 		"keyspace",

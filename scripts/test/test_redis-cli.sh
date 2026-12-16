@@ -261,6 +261,8 @@ assert_pattern "CONFIG SET unsupported parameter"  "ERR Unsupported CONFIG param
 assert_eq  "CONFIG SET restore slowlog threshold"  "OK"              CONFIG SET slowlog-log-slower-than 1500000
 assert_pattern "INFO contains server section"     "^# Server[[:space:]]?$" INFO
 assert_pattern "INFO contains Redis version"      "^redis_version:[0-9]" INFO
+assert_pattern "INFO commandstats contains section" "^# Commandstats[[:space:]]?$" INFO commandstats
+assert_pattern "INFO commandstats has cmdstat_ping" "^cmdstat_ping:calls=" INFO commandstats
 assert_eq "LOLWUT"                               "Ask me a question (⊃｡•́‿•̀｡)⊃" LOLWUT
 assert_eq  "FLUSHALL"                    "OK"                FLUSHALL
 

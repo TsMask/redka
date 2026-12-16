@@ -3,12 +3,30 @@ package redis
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
+
+// CommandStats holds live per-command counters for INFO commandstats.
+type CommandStats struct {
+	Name          string
+	Calls         int64
+	Usec          int64
+	RejectedCalls int64
+	FailedCalls   int64
+}
+
+// commandStat stores atomic counters for a single command stats key.
+type commandStat struct {
+	calls         atomic.Int64
+	usec          atomic.Int64
+	rejectedCalls atomic.Int64
+	failedCalls   atomic.Int64
+}
 
 // RuntimeStats stores live server counters shared across connections.
 type RuntimeStats struct {
@@ -45,6 +63,10 @@ type RuntimeStats struct {
 	errorStats   map[string]int64
 	errorStatsMu sync.RWMutex
 
+	// Per-command stats for INFO commandstats, keyed by the name returned by
+	// CommandStatsName (for example "config|get").
+	commandStats sync.Map // map[string]*commandStat
+
 	// Memory stats
 	peakMemoryMu sync.Mutex
 	peakMemory   int64
@@ -71,6 +93,7 @@ type RuntimeSnapshot struct {
 	LruClock                 int64
 	ServerTimeUsec           int64
 	ErrorStats               map[string]int64
+	CommandStats             []CommandStats
 	PeakMemory               int64
 }
 
@@ -174,8 +197,104 @@ func (s *RuntimeStats) Snapshot(now time.Time) RuntimeSnapshot {
 		LruClock:                 int64(now.Unix() % (1 << 31)),
 		ServerTimeUsec:           now.UnixNano() / 1000,
 		ErrorStats:               s.GetErrorStats(),
+		CommandStats:             s.GetCommandStats(),
 		PeakMemory:               s.GetPeakMemory(),
 	}
+}
+
+// commandStatsContainers are commands whose first argument is part of the
+// INFO commandstats key, for example CONFIG GET -> config|get. Only known
+// subcommands are tracked, so arbitrary input cannot grow the stats table.
+var commandStatsContainers = map[string]map[string]struct{}{
+	"client": {
+		"id": {}, "info": {}, "list": {}, "kill": {}, "getname": {},
+		"setname": {}, "setinfo": {}, "pause": {}, "unpause": {},
+		"reply": {}, "tracking": {}, "trackinginfo": {}, "unblock": {},
+		"caching": {}, "getredir": {}, "no-evict": {}, "no-touch": {},
+	},
+	"command": {
+		"count": {}, "docs": {}, "getkeys": {}, "help": {}, "info": {}, "list": {},
+	},
+	"config": {
+		"get": {}, "set": {}, "resetstat": {}, "rewrite": {}, "help": {},
+	},
+	"memory": {
+		"doctor": {}, "help": {}, "malloc-stats": {}, "purge": {}, "stats": {}, "usage": {},
+	},
+	"slowlog": {
+		"get": {}, "len": {}, "reset": {}, "help": {},
+	},
+}
+
+// CommandStatsName returns the INFO commandstats key for a command.
+func CommandStatsName(name string, args [][]byte) string {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "" {
+		return ""
+	}
+	subcommands, ok := commandStatsContainers[name]
+	if !ok || len(args) == 0 {
+		return name
+	}
+	sub := strings.ToLower(strings.TrimSpace(string(args[0])))
+	if sub == "" {
+		return name
+	}
+	if _, ok := subcommands[sub]; !ok {
+		return name
+	}
+	return name + "|" + sub
+}
+
+// OnCommandCall records one executed command with its duration in microseconds.
+func (s *RuntimeStats) OnCommandCall(name string, usec int64, failed bool) {
+	if name == "" {
+		return
+	}
+	stat := s.loadCommandStat(name)
+	stat.calls.Add(1)
+	if usec > 0 {
+		stat.usec.Add(usec)
+	}
+	if failed {
+		stat.failedCalls.Add(1)
+	}
+}
+
+// OnCommandRejected records a command rejected before execution.
+func (s *RuntimeStats) OnCommandRejected(name string) {
+	if name == "" {
+		return
+	}
+	s.loadCommandStat(name).rejectedCalls.Add(1)
+}
+
+func (s *RuntimeStats) loadCommandStat(name string) *commandStat {
+	if v, ok := s.commandStats.Load(name); ok {
+		return v.(*commandStat)
+	}
+	v, _ := s.commandStats.LoadOrStore(name, &commandStat{})
+	return v.(*commandStat)
+}
+
+// GetCommandStats returns a copy of all per-command stats sorted by name.
+func (s *RuntimeStats) GetCommandStats() []CommandStats {
+	stats := make([]CommandStats, 0)
+	s.commandStats.Range(func(key, value any) bool {
+		cs := value.(*commandStat)
+		stats = append(stats, CommandStats{
+			Name:          key.(string),
+			Calls:         cs.calls.Load(),
+			Usec:          cs.usec.Load(),
+			RejectedCalls: cs.rejectedCalls.Load(),
+			FailedCalls:   cs.failedCalls.Load(),
+		})
+		return true
+	})
+	sort.Slice(stats, func(i, j int) bool {
+		return stats[i].Name < stats[j].Name
+	})
+	return stats
 }
 
 // AddNetInput adds bytes to the network input counter.
