@@ -70,6 +70,15 @@ type RuntimeStats struct {
 	// Memory stats
 	peakMemoryMu sync.Mutex
 	peakMemory   int64
+
+	// Persistence stats
+	dirtyChanges     atomic.Int64
+	totalWrites      atomic.Int64
+	saveMu           sync.Mutex
+	saveCount        int64
+	lastSaveTime     int64
+	lastSaveDuration time.Duration
+	lastSaveStatus   string
 }
 
 // RuntimeSnapshot is a point-in-time view of runtime counters.
@@ -95,14 +104,22 @@ type RuntimeSnapshot struct {
 	ErrorStats               map[string]int64
 	CommandStats             []CommandStats
 	PeakMemory               int64
+	TotalWritesProcessed     int64
+	ChangesSinceLastSave     int64
+	SaveCount                int64
+	LastSaveTime             int64
+	LastSaveDurationUsec     int64
+	LastSaveStatus           string
 }
 
 // NewRuntimeStats creates an initialized runtime stats container.
 func NewRuntimeStats(startedAt time.Time, runID string) *RuntimeStats {
 	stats := &RuntimeStats{
-		startedAtUnix: startedAt.Unix(),
-		runID:         runID,
-		errorStats:    make(map[string]int64),
+		startedAtUnix:  startedAt.Unix(),
+		runID:          runID,
+		errorStats:     make(map[string]int64),
+		lastSaveTime:   startedAt.Unix(),
+		lastSaveStatus: "ok",
 	}
 	stats.opsSecond.Store(startedAt.Unix())
 	return stats
@@ -154,6 +171,29 @@ func (s *RuntimeStats) OnCommand(now time.Time) {
 	}
 }
 
+// OnWriteCommand records a command that modifies the dataset.
+func (s *RuntimeStats) OnWriteCommand() {
+	s.totalWrites.Add(1)
+	s.dirtyChanges.Add(1)
+}
+
+// OnSave records a SAVE attempt and clears pending changes on success.
+func (s *RuntimeStats) OnSave(duration time.Duration, err error) {
+	s.saveMu.Lock()
+	s.saveCount++
+	s.lastSaveTime = time.Now().Unix()
+	s.lastSaveDuration = duration
+	if err != nil {
+		s.lastSaveStatus = "err"
+	} else {
+		s.lastSaveStatus = "ok"
+	}
+	s.saveMu.Unlock()
+	if err == nil {
+		s.dirtyChanges.Store(0)
+	}
+}
+
 // Snapshot returns current runtime counters.
 func (s *RuntimeStats) Snapshot(now time.Time) RuntimeSnapshot {
 	uptime := now.Unix() - s.startedAtUnix
@@ -177,6 +217,13 @@ func (s *RuntimeStats) Snapshot(now time.Time) RuntimeSnapshot {
 		netOutputKbps = float64(s.netOutputInSecond.Load()) / 1024.0
 	}
 
+	s.saveMu.Lock()
+	saveCount := s.saveCount
+	lastSaveTime := s.lastSaveTime
+	lastSaveDuration := s.lastSaveDuration
+	lastSaveStatus := s.lastSaveStatus
+	s.saveMu.Unlock()
+
 	return RuntimeSnapshot{
 		RunID:                    s.runID,
 		UptimeInSeconds:          uptime,
@@ -199,6 +246,12 @@ func (s *RuntimeStats) Snapshot(now time.Time) RuntimeSnapshot {
 		ErrorStats:               s.GetErrorStats(),
 		CommandStats:             s.GetCommandStats(),
 		PeakMemory:               s.GetPeakMemory(),
+		TotalWritesProcessed:     s.totalWrites.Load(),
+		ChangesSinceLastSave:     s.dirtyChanges.Load(),
+		SaveCount:                saveCount,
+		LastSaveTime:             lastSaveTime,
+		LastSaveDurationUsec:     lastSaveDuration.Microseconds(),
+		LastSaveStatus:           lastSaveStatus,
 	}
 }
 

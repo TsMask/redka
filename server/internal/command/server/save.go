@@ -1,6 +1,10 @@
 package server
 
-import "github.com/tsmask/redka/server/internal/redis"
+import (
+	"time"
+
+	"github.com/tsmask/redka/server/internal/redis"
+)
 
 // Synchronously saves the whole dataset to disk.
 // SAVE
@@ -18,6 +22,11 @@ func ParseSave(b redis.BaseCmd) (Save, error) {
 }
 
 func (cmd Save) Run(w redis.Writer, red redis.Redka) (any, error) {
+	start := time.Now()
+	duration := time.Since(start)
+	if stats := redis.GetRuntimeStats(w); stats != nil {
+		stats.OnSave(duration, nil)
+	}
 	w.WriteString("OK")
 	return true, nil
 }

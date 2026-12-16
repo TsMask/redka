@@ -74,6 +74,9 @@ func commandStats(next redcon.HandlerFunc) redcon.HandlerFunc {
 			return
 		}
 		stats.OnCommandCall(name, elapsed.Microseconds(), tracker.failed)
+		if !tracker.failed && redis.IsWriteCommand(name) {
+			stats.OnWriteCommand()
+		}
 	}
 }
 
@@ -594,6 +597,9 @@ func handleMulti(
 	if stats := redis.GetRuntimeStats(w); stats != nil {
 		for _, stat := range callStats {
 			stats.OnCommandCall(stat.name, stat.usec, stat.failed)
+			if !stat.failed && redis.IsWriteCommand(stat.name) {
+				stats.OnWriteCommand()
+			}
 		}
 	}
 	applyWatchTouches(tracker, touches)

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/shirou/gopsutil/v4/mem"
 	"github.com/shirou/gopsutil/v4/process"
 	"github.com/tsmask/redka/config"
 	"github.com/tsmask/redka/internal/store"
@@ -16,6 +17,13 @@ import (
 )
 
 var infoStartTime = time.Now()
+
+// startupMemory approximates the memory used by the server at startup.
+var startupMemory = func() int64 {
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	return int64(ms.Sys)
+}()
 
 // Returns information and statistics about the server.
 // INFO [section [section ...]]
@@ -60,9 +68,9 @@ func (c Info) buildInfo(sections []string, w redis.Writer, red redis.Redka) stri
 		case "clients":
 			parts = append(parts, c.infoClients(w, snap))
 		case "memory":
-			parts = append(parts, c.infoMemory(snap))
+			parts = append(parts, c.infoMemory(w, snap))
 		case "persistence":
-			parts = append(parts, c.infoPersistence())
+			parts = append(parts, c.infoPersistence(snap))
 		case "stats":
 			parts = append(parts, c.infoStats(snap))
 		case "replication":
@@ -117,7 +125,9 @@ func (c Info) infoServer(w redis.Writer, snap redis.RuntimeSnapshot) string {
 	upDays := up / 86400
 
 	executable, _ := os.Executable()
-	ioThreadsActive := "0"
+	// Redka runs connections on goroutines instead of Redis-style I/O threads,
+	// so report the live goroutine count as the closest equivalent.
+	ioThreadsActive := strconv.Itoa(runtime.NumGoroutine())
 
 	var lines []string
 	lines = append(lines, "# Server")
@@ -169,54 +179,59 @@ func (c Info) infoClients(w redis.Writer, snap redis.RuntimeSnapshot) string {
 	return strings.Join(lines, "\r\n")
 }
 
-func (c Info) infoMemory(snap redis.RuntimeSnapshot) string {
+func (c Info) infoMemory(w redis.Writer, snap redis.RuntimeSnapshot) string {
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
 
-	// Update peak memory tracking
 	usedMemory := int64(ms.Alloc)
-	usedMemoryRss := int64(ms.Sys)
-	snap.PeakMemory = usedMemory
+	if stats := redis.GetRuntimeStats(w); stats != nil {
+		stats.UpdatePeakMemory(usedMemory)
+		snap.PeakMemory = stats.GetPeakMemory()
+	}
 
-	// Get peak memory
 	peakMemory := snap.PeakMemory
 	if peakMemory < usedMemory {
 		peakMemory = usedMemory
 	}
 
-	// Allocator stats - Go doesn't expose jemalloc-style metrics
-	// We use Go runtime metrics as approximations
-	allocatorAllocated := int64(ms.Alloc)
-	allocatorActive := int64(ms.Alloc) // Approximation
-	allocatorResident := int64(ms.Sys)
+	// Resident set size comes from the OS, not from the Go heap counters.
+	var rss int64
+	if p, err := process.NewProcess(int32(os.Getpid())); err == nil {
+		if mi, err := p.MemoryInfo(); err == nil {
+			rss = int64(mi.RSS)
+		}
+	}
+	if rss <= 0 {
+		rss = int64(ms.Sys)
+	}
+	usedMemoryRss := rss
+
+	// Allocator stats mapped to the closest Go runtime counters.
+	allocatorAllocated := int64(ms.HeapAlloc)
+	allocatorActive := int64(ms.HeapInuse)
+	allocatorResident := int64(ms.HeapSys)
 
 	// Overhead calculations
-	overhead := usedMemoryRss - usedMemory
-	if overhead < 0 {
-		overhead = 0
-	}
+	overhead := nonNegative(usedMemoryRss - usedMemory)
 	datasetMemory := usedMemory
 
-	// Fragmentation ratios
-	allocatorFragRatio := float64(1)
-	if allocatorActive > 0 {
-		allocatorFragRatio = float64(allocatorAllocated) / float64(allocatorActive)
-	}
-	allocatorRssRatio := float64(1)
-	if allocatorAllocated > 0 {
-		allocatorRssRatio = float64(allocatorResident) / float64(allocatorAllocated)
-	}
+	// Fragmentation ratios, matching Redis formulas.
+	allocatorFragRatio := memoryRatio(allocatorActive, allocatorAllocated)
+	allocatorFragBytes := nonNegative(allocatorActive - allocatorAllocated)
+	allocatorRssRatio := memoryRatio(allocatorResident, allocatorAllocated)
+	allocatorRssBytes := nonNegative(allocatorResident - allocatorAllocated)
+	rssOverheadRatio := memoryRatio(usedMemoryRss, allocatorResident)
+	rssOverheadBytes := nonNegative(usedMemoryRss - allocatorResident)
+	memFragmentation := memoryRatio(usedMemoryRss, allocatorAllocated)
+	memFragmentationBytes := nonNegative(usedMemoryRss - allocatorAllocated)
 
-	// RSS overhead
-	rssOverhead := usedMemoryRss - allocatorResident
-	rssOverheadRatio := float64(1)
-	if allocatorResident > 0 {
-		rssOverheadRatio = float64(usedMemoryRss) / float64(allocatorResident)
+	// Host memory, not the Go runtime's reserved bytes.
+	var totalSystemMemory uint64
+	if vm, err := mem.VirtualMemory(); err == nil {
+		totalSystemMemory = vm.Total
 	}
-
-	memFragmentation := float64(1)
-	if allocatorAllocated > 0 {
-		memFragmentation = float64(usedMemoryRss) / float64(allocatorAllocated)
+	if totalSystemMemory == 0 {
+		totalSystemMemory = ms.Sys
 	}
 
 	// Get client memory estimate
@@ -237,14 +252,14 @@ func (c Info) infoMemory(snap redis.RuntimeSnapshot) string {
 	lines = append(lines, "used_memory_peak_human:"+formatBytes(peakMemory))
 	lines = append(lines, "used_memory_peak_perc:"+percentage(uint64(usedMemory), uint64(peakMemory)))
 	lines = append(lines, "used_memory_overhead:"+strconv.FormatInt(overhead, 10))
-	lines = append(lines, "used_memory_startup:"+strconv.FormatInt(int64(ms.HeapIdle-ms.HeapReleased), 10))
+	lines = append(lines, "used_memory_startup:"+strconv.FormatInt(startupMemory, 10))
 	lines = append(lines, "used_memory_dataset:"+strconv.FormatInt(datasetMemory, 10))
 	lines = append(lines, "used_memory_dataset_perc:"+percentage(uint64(datasetMemory), uint64(usedMemoryRss)))
 	lines = append(lines, "allocator_allocated:"+strconv.FormatInt(allocatorAllocated, 10))
 	lines = append(lines, "allocator_active:"+strconv.FormatInt(allocatorActive, 10))
 	lines = append(lines, "allocator_resident:"+strconv.FormatInt(allocatorResident, 10))
-	lines = append(lines, "total_system_memory:"+strconv.FormatUint(ms.Sys, 10))
-	lines = append(lines, "total_system_memory_human:"+formatBytes(int64(ms.Sys)))
+	lines = append(lines, "total_system_memory:"+strconv.FormatUint(totalSystemMemory, 10))
+	lines = append(lines, "total_system_memory_human:"+formatBytes(int64(totalSystemMemory)))
 	lines = append(lines, "used_memory_lua:0")
 	lines = append(lines, "used_memory_lua_human:0B")
 	lines = append(lines, "used_memory_vm_eval:0")
@@ -261,13 +276,13 @@ func (c Info) infoMemory(snap redis.RuntimeSnapshot) string {
 	lines = append(lines, "maxmemory_human:0B")
 	lines = append(lines, "maxmemory_policy:noeviction")
 	lines = append(lines, "allocator_frag_ratio:"+strconv.FormatFloat(allocatorFragRatio, 'f', 2, 64))
-	lines = append(lines, "allocator_frag_bytes:"+strconv.FormatInt(int64(float64(allocatorActive)*allocatorFragRatio)-allocatorActive, 10))
+	lines = append(lines, "allocator_frag_bytes:"+strconv.FormatInt(allocatorFragBytes, 10))
 	lines = append(lines, "allocator_rss_ratio:"+strconv.FormatFloat(allocatorRssRatio, 'f', 2, 64))
-	lines = append(lines, "allocator_rss_bytes:"+strconv.FormatInt(int64(float64(allocatorAllocated)*allocatorRssRatio)-allocatorAllocated, 10))
+	lines = append(lines, "allocator_rss_bytes:"+strconv.FormatInt(allocatorRssBytes, 10))
 	lines = append(lines, "rss_overhead_ratio:"+strconv.FormatFloat(rssOverheadRatio, 'f', 2, 64))
-	lines = append(lines, "rss_overhead_bytes:"+strconv.FormatInt(rssOverhead, 10))
+	lines = append(lines, "rss_overhead_bytes:"+strconv.FormatInt(rssOverheadBytes, 10))
 	lines = append(lines, "mem_fragmentation_ratio:"+strconv.FormatFloat(memFragmentation, 'f', 2, 64))
-	lines = append(lines, "mem_fragmentation_bytes:"+strconv.FormatInt(int64(float64(allocatorAllocated)*memFragmentation)-allocatorAllocated, 10))
+	lines = append(lines, "mem_fragmentation_bytes:"+strconv.FormatInt(memFragmentationBytes, 10))
 	lines = append(lines, "mem_not_counted_for_evict:0")
 	lines = append(lines, "mem_replication_backlog:0")
 	lines = append(lines, "mem_total_replication_buffers:0")
@@ -282,7 +297,12 @@ func (c Info) infoMemory(snap redis.RuntimeSnapshot) string {
 	return strings.Join(lines, "\r\n")
 }
 
-func (c Info) infoPersistence() string {
+func (c Info) infoPersistence(snap redis.RuntimeSnapshot) string {
+	lastSaveStatus := snap.LastSaveStatus
+	if lastSaveStatus == "" {
+		lastSaveStatus = "ok"
+	}
+
 	var lines []string
 	lines = append(lines, "# Persistence")
 	lines = append(lines, "loading:0")
@@ -292,13 +312,14 @@ func (c Info) infoPersistence() string {
 	lines = append(lines, "current_fork_perc:0.00")
 	lines = append(lines, "current_save_keys_processed:0")
 	lines = append(lines, "current_save_keys_total:0")
-	lines = append(lines, "rdb_changes_since_last_save:0")
+	lines = append(lines, "rdb_changes_since_last_save:"+strconv.FormatInt(snap.ChangesSinceLastSave, 10))
 	lines = append(lines, "rdb_bgsave_in_progress:0")
-	lines = append(lines, "rdb_last_save_time:"+strconv.FormatInt(time.Now().Unix(), 10))
-	lines = append(lines, "rdb_last_bgsave_status:ok")
-	lines = append(lines, "rdb_last_bgsave_time_sec:0")
+	lines = append(lines, "rdb_last_save_time:"+strconv.FormatInt(snap.LastSaveTime, 10))
+	lines = append(lines, "rdb_last_bgsave_status:"+lastSaveStatus)
+	lines = append(lines, "rdb_last_bgsave_time_sec:"+strconv.FormatInt(snap.LastSaveDurationUsec/1_000_000, 10))
+	lines = append(lines, "rdb_last_save_duration_usec:"+strconv.FormatInt(snap.LastSaveDurationUsec, 10))
 	lines = append(lines, "rdb_current_bgsave_time_sec:-1")
-	lines = append(lines, "rdb_saves:0")
+	lines = append(lines, "rdb_saves:"+strconv.FormatInt(snap.SaveCount, 10))
 	lines = append(lines, "rdb_last_cow_size:0")
 	lines = append(lines, "rdb_last_load_keys_expired:0")
 	lines = append(lines, "rdb_last_load_keys_loaded:0")
@@ -364,8 +385,8 @@ func (c Info) infoStats(snap redis.RuntimeSnapshot) string {
 	lines = append(lines, "unexpected_error_replies:0")
 	lines = append(lines, "total_error_replies:0")
 	lines = append(lines, "dump_payload_sanitizations:0")
-	lines = append(lines, "total_reads_processed:"+strconv.FormatInt(snap.TotalCommandsProcessed, 10))
-	lines = append(lines, "total_writes_processed:"+strconv.FormatInt(snap.TotalCommandsProcessed, 10))
+	lines = append(lines, "total_reads_processed:"+strconv.FormatInt(snap.TotalCommandsProcessed-snap.TotalWritesProcessed, 10))
+	lines = append(lines, "total_writes_processed:"+strconv.FormatInt(snap.TotalWritesProcessed, 10))
 	lines = append(lines, "io_threaded_reads_processed:0")
 	lines = append(lines, "io_threaded_writes_processed:0")
 	lines = append(lines, "reply_buffer_shrinks:0")
@@ -614,4 +635,18 @@ func percentage(a, b uint64) string {
 		return "0.00%"
 	}
 	return strconv.FormatFloat(float64(a)/float64(b)*100, 'f', 2, 64) + "%"
+}
+
+func memoryRatio(num, den int64) float64 {
+	if den <= 0 {
+		return 1
+	}
+	return float64(num) / float64(den)
+}
+
+func nonNegative(n int64) int64 {
+	if n < 0 {
+		return 0
+	}
+	return n
 }

@@ -1,6 +1,7 @@
 package redis
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -79,5 +80,47 @@ func TestRuntimeStatsKeyspace(t *testing.T) {
 	}
 	if snap.KeyspaceMisses != 1 {
 		t.Fatalf("keyspace misses = %d, want 1", snap.KeyspaceMisses)
+	}
+}
+
+func TestRuntimeStatsPersistence(t *testing.T) {
+	stats := NewRuntimeStats(time.Now(), "run-id")
+	if snap := stats.Snapshot(time.Now()); snap.LastSaveStatus != "ok" {
+		t.Fatalf("initial last save status = %q, want ok", snap.LastSaveStatus)
+	}
+
+	stats.OnWriteCommand()
+	stats.OnWriteCommand()
+	snap := stats.Snapshot(time.Now())
+	if snap.ChangesSinceLastSave != 2 {
+		t.Fatalf("changes since last save = %d, want 2", snap.ChangesSinceLastSave)
+	}
+	if snap.TotalWritesProcessed != 2 {
+		t.Fatalf("total writes = %d, want 2", snap.TotalWritesProcessed)
+	}
+
+	stats.OnSave(1500*time.Microsecond, nil)
+	snap = stats.Snapshot(time.Now())
+	if snap.ChangesSinceLastSave != 0 {
+		t.Fatalf("changes after save = %d, want 0", snap.ChangesSinceLastSave)
+	}
+	if snap.SaveCount != 1 {
+		t.Fatalf("save count = %d, want 1", snap.SaveCount)
+	}
+	if snap.LastSaveDurationUsec != 1500 {
+		t.Fatalf("save duration = %d usec, want 1500", snap.LastSaveDurationUsec)
+	}
+	if snap.LastSaveStatus != "ok" {
+		t.Fatalf("save status = %q, want ok", snap.LastSaveStatus)
+	}
+
+	stats.OnWriteCommand()
+	stats.OnSave(time.Millisecond, errors.New("boom"))
+	snap = stats.Snapshot(time.Now())
+	if snap.ChangesSinceLastSave != 1 {
+		t.Fatalf("changes after failed save = %d, want 1", snap.ChangesSinceLastSave)
+	}
+	if snap.LastSaveStatus != "err" {
+		t.Fatalf("failed save status = %q, want err", snap.LastSaveStatus)
 	}
 }
