@@ -28,9 +28,6 @@ case "${PKG_ARCH}" in
     armv7l) PKG_ARCH="armhf" ;;
 esac
 
-PKG_VERSION="${PKG_NAME}-${VERSION}-${OS_ID}${OS_VERSION_ID}.${ARCH}.rpm"
-PKG_OUTPUT="${PKG_NAME}-${VERSION}-${OS_ID}${OS_VERSION_ID}-${PKG_ARCH}.rpm"
-
 ## Check binary, it is produced by "make build"
 BINARY="${PROJECT_DIR}/build/redka"
 if [ ! -x "${BINARY}" ]; then
@@ -135,7 +132,18 @@ cp "${SCRIPTS_DIR}/redka.service" "${DEST_DIR}/redka.service"
 
 rpmbuild --define "_topdir ${DEST_DIR}" -bb "${DEST_DIR}/SPEC"
 
-cp "${DEST_DIR}/RPMS/${ARCH}/${PKG_VERSION}" "${PROJECT_DIR}/build/${PKG_OUTPUT}"
+# rpmbuild may append a distribution suffix to Release (Kylin adds ".ky10"),
+# so use the produced file instead of reconstructing its name.
+RPM_PATH="$(find "${DEST_DIR}/RPMS/${ARCH}" -maxdepth 1 -type f \
+    -name "${PKG_NAME}-${VERSION}-*.${ARCH}.rpm" -print -quit)"
+if [ -z "${RPM_PATH}" ]; then
+    echo "Error: RPM package not found in ${DEST_DIR}/RPMS/${ARCH}" >&2
+    exit 1
+fi
+
+RPM_NAME="$(basename "${RPM_PATH}")"
+PKG_OUTPUT="${RPM_NAME%.${ARCH}.rpm}-${PKG_ARCH}.rpm"
+cp "${RPM_PATH}" "${PROJECT_DIR}/build/${PKG_OUTPUT}"
 rm -rf "${DEST_DIR}"
 
 echo "${PROJECT_DIR}/build/${PKG_OUTPUT}"
